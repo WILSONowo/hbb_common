@@ -159,28 +159,33 @@ impl AddrMangle {
     }
 
     pub fn decode(bytes: &[u8]) -> SocketAddr {
-        use std::convert::TryInto;
+        Self::try_decode(bytes).unwrap_or_else(|| Config::get_any_listen_addr(false))
+    }
 
+    /// Reject malformed rendezvous routes instead of wrapping the decoded IP or port.
+    pub fn try_decode(bytes: &[u8]) -> Option<SocketAddr> {
+        use std::convert::{TryFrom, TryInto};
+
+        if bytes.is_empty() {
+            return None;
+        }
         if bytes.len() > 16 {
             if bytes.len() != 18 {
-                return Config::get_any_listen_addr(false);
+                return None;
             }
             let tmp: [u8; 2] = bytes[16..].try_into().unwrap_or_default();
             let port = u16::from_le_bytes(tmp);
             let tmp: [u8; 16] = bytes[..16].try_into().unwrap_or_default();
             let ip = std::net::Ipv6Addr::from(tmp);
-            return SocketAddr::new(IpAddr::V6(ip), port);
+            return Some(SocketAddr::new(IpAddr::V6(ip), port));
         }
         let mut padded = [0u8; 16];
         padded[..bytes.len()].copy_from_slice(bytes);
         let number = u128::from_le_bytes(padded);
         let tm = (number >> 17) & (u32::max_value() as u128);
-        let ip = (((number >> 49) - tm) as u32).to_le_bytes();
-        let port = (number & 0xFFFFFF) - (tm & 0xFFFF);
-        SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
-            port as u16,
-        ))
+        let ip = u32::try_from((number >> 49).checked_sub(tm)?).ok()?;
+        let port = u16::try_from((number & 0x1FFFF).checked_sub(tm & 0xFFFF)?).ok()?;
+        Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip.to_le_bytes()), port)))
     }
 }
 
@@ -447,6 +452,15 @@ pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_mangle_rejects_invalid_routes() {
+        for raw in [&[][..], &[0, 0, 2], &[255; 16], &[0; 17], &[0; 19]] {
+            assert!(AddrMangle::try_decode(raw).is_none());
+        }
+        let addr = "255.255.255.255:65535".parse().unwrap();
+        assert_eq!(AddrMangle::try_decode(&AddrMangle::encode(addr)), Some(addr));
+    }
 
     #[test]
     fn test_mangle() {

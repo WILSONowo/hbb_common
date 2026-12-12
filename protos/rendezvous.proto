@@ -23,6 +23,7 @@ message PunchHoleRequest {
   ConnType conn_type = 4;
   string token = 5;
   string version = 6;
+  int32 udp_port = 7;
   bool force_relay = 8;
   bytes socket_addr_v6 = 10;
 }
@@ -31,6 +32,7 @@ message PunchHole {
   bytes socket_addr = 1;
   string relay_server = 2;
   NatType nat_type = 3;
+  int32 udp_port = 4;
   bool force_relay = 5;
   bytes socket_addr_v6 = 7;
 }
@@ -98,6 +100,7 @@ message PunchHoleResponse {
   }
   string other_failure = 7;
   int32 feedback = 8;
+  bool is_udp = 9;
   bytes socket_addr_v6 = 11;
 }
 

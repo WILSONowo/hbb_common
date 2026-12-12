@@ -456,7 +456,9 @@ impl Proxy {
         T: IntoTargetAddr<'a>,
     {
         use std::convert::TryFrom;
-        let verifier = rustls_platform_verifier::tls_config();
+        use rustls_platform_verifier::ConfigVerifierExt;
+        let verifier = tokio_rustls::rustls::ClientConfig::with_platform_verifier()
+            .map_err(std::io::Error::other)?;
         let url_domain = self.intercept.get_domain()?;
 
         let domain = rustls_pki_types::ServerName::try_from(url_domain.as_str())
