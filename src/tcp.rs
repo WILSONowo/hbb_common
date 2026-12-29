@@ -185,8 +185,23 @@ impl FramedStream {
     pub fn attach_backup(&mut self, port: backup::Port) -> bool {
         let Some(key) = &self.2 else { return false };
         let merge = self.4.get_or_insert_with(|| Box::new(backup::Merge::start(key.2)));
+        if !merge.primary() { return false; }
         merge.attach(port);
         true
+    }
+
+    /// Defer a desktop record until next() can drain it alongside incoming input.
+    /// False means the caller must use send() (e.g. an attached control backup).
+    pub fn queue_desktop(
+        &mut self, msg: &impl Message, wake: &std::sync::Arc<tokio::sync::Notify>,
+    ) -> ResultType<bool> {
+        let Some(key) = &mut self.2 else { return Ok(false) };
+        let merge = self.4.get_or_insert_with(|| Box::new(backup::Merge::start(key.2)));
+        merge.queue(&mut self.0, key, msg, wake, self.3)
+    }
+
+    pub fn desktop_pending(&self) -> bool {
+        self.4.as_ref().is_some_and(|m| m.flushing.is_some())
     }
 
     pub fn primary_connected(&self) -> bool {
@@ -212,6 +227,11 @@ impl FramedStream {
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
         let mut msg = msg;
         if let Some(key) = self.2.as_mut() {
+            // A timed write may have already emitted part of a record. Keep
+            // failure state even when no backup was negotiated.
+            if self.3 > 0 && self.4.is_none() {
+                self.4 = Some(Box::new(backup::Merge::start(key.2)));
+            }
             msg = key.enc(&msg);
             if let Some(merge) = self.4.as_mut() {
                 merge.send(&mut self.0, msg.into(), key.1, self.3).await?;

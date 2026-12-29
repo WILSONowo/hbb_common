@@ -89,7 +89,10 @@ pub struct Merge {
     port: Option<Port>,
     primary: bool,
     primary_read: u64,
+    failed: bool,
     pending: Option<Record>,
+    // One desktop picture plus bounded controls. Framed owns any partial write.
+    pub(super) flushing: Option<(tokio::time::Instant, Arc<tokio::sync::Notify>, usize)>,
 }
 
 impl Merge {
@@ -98,7 +101,9 @@ impl Merge {
             port: None,
             primary: true,
             primary_read: delivered,
+            failed: false,
             pending: None,
+            flushing: None,
         }
     }
 
@@ -109,6 +114,50 @@ impl Merge {
 
     pub(super) fn primary(&self) -> bool {
         self.primary
+    }
+
+    pub(super) fn queue(
+        &mut self,
+        wire: &mut Wire,
+        key: &mut super::Encrypt,
+        msg: &impl protobuf::Message,
+        wake: &Arc<tokio::sync::Notify>,
+        deadline: u64,
+    ) -> crate::ResultType<bool> {
+        // Never bypass a live duplicate writer or a retired primary.
+        if self.primary && self.port.as_ref().is_some_and(|p| p.tx.tx.is_closed()) {
+            self.port = None;
+            self.pending = None;
+        }
+        if !self.primary || self.port.is_some() || deadline == 0 {
+            return Ok(false);
+        }
+        let len = msg.compute_size() as usize;
+        if self
+            .flushing
+            .as_ref()
+            .is_some_and(|(_, _, n)| n.saturating_add(len) > 65536)
+        {
+            return Ok(false);
+        }
+        let data = msg.write_to_bytes()?;
+        wire.start_send_unpin(Bytes::from(key.enc(&data)))?;
+        if let Some((_, _, n)) = self.flushing.as_mut() {
+            *n += len;
+        } else {
+            self.flushing = Some((
+                tokio::time::Instant::now() + Duration::from_millis(deadline),
+                wake.clone(),
+                0,
+            ));
+        }
+        Ok(true)
+    }
+
+    fn drained(&mut self) {
+        if let Some((_, wake, _)) = self.flushing.take() {
+            wake.notify_one();
+        }
     }
 
     pub(super) async fn send(
@@ -136,16 +185,22 @@ impl Merge {
             (true, ms) => ms.min(MAX_WAIT),
             (false, ms) => ms,
         };
-        let result = if wait == 0 {
+        let result = if let Some((until, _, _)) = &self.flushing {
+            tokio::time::timeout_at(*until, wire.send(bytes))
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        } else if wait == 0 {
             wire.send(bytes).await
         } else {
             timeout(Duration::from_millis(wait), wire.send(bytes))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         };
+        self.drained();
         if result.is_err() {
             // A timeout can leave a partial record on TCP. Do not resume that writer.
             self.primary = false;
+            self.failed = true;
             if self.port.is_some() {
                 return Ok(());
             }
@@ -171,10 +226,34 @@ impl Merge {
             }
             let buffered = self.pending.is_some();
             if !self.primary && (self.port.is_none() || buffered) {
+                if self.failed && !buffered {
+                    return Some(Err(io::ErrorKind::ConnectionAborted.into()));
+                }
                 return None;
             }
+            let deadline = self.flushing.as_ref().map(|p| p.0);
             tokio::select! {
-                result = wire.next(), if self.primary => match result {
+                result = async {
+                    if let Some(until) = deadline {
+                        if tokio::time::Instant::now() >= until {
+                            return Some(Some(Err(io::Error::new(io::ErrorKind::TimedOut, "desktop write timeout"))));
+                        }
+                        let io = futures::future::poll_fn(|cx| {
+                            match wire.poll_flush_unpin(cx) {
+                                std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(None),
+                                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Some(Err(e)))),
+                                std::task::Poll::Pending => wire.poll_next_unpin(cx).map(Some),
+                            }
+                        });
+                        tokio::time::timeout_at(until, io).await.unwrap_or_else(|_| {
+                            Some(Some(Err(io::Error::new(io::ErrorKind::TimedOut, "desktop write timeout"))))
+                        })
+                    } else {
+                        Some(wire.next().await)
+                    }
+                }, if self.primary => match result {
+                    None => { self.drained(); continue; }
+                    Some(result) => match result {
                     Some(Ok(bytes)) if bytes.len() <= 1 => return Some(Ok(bytes)),
                     Some(Ok(bytes)) => {
                         let Some(n) = self.primary_read.checked_add(1) else { return None };
@@ -183,11 +262,14 @@ impl Merge {
                     }
                     closed => {
                         self.primary = false;
+                        self.failed = matches!(&closed, Some(Err(e)) if matches!(e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted));
+                        self.drained();
                         if self.port.is_none() { return closed; }
                         // A retired TCP leg must not linger in CLOSE_WAIT for a long session.
                         let _ = wire.get_mut().shutdown().await;
                     }
-                },
+                }},
                 packet = async {
                     match &mut self.port {
                         Some(port) => port.recv().await,
@@ -218,6 +300,45 @@ mod tests {
             writer.submit(n, Bytes::from_static(&[0; 32])).unwrap();
         }
         assert!(writer.submit(240, Bytes::from_static(&[0; 32])).is_err());
+    }
+
+    #[tokio::test]
+    async fn partial_desktop_write_keeps_reads_live_and_never_resumes_after_timeout() {
+        use super::super::FramedStream;
+        let (a, b) = tokio::io::duplex(64);
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut tx = FramedStream::from(a, addr);
+        let mut rx = FramedStream::from(b, addr);
+        let key = sodiumoxide::crypto::secretbox::gen_key();
+        tx.set_key(key.clone());
+        rx.set_key(key);
+        tx.set_send_timeout(180);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let mut data = protobuf::well_known_types::wrappers::StringValue::new();
+        data.value = "a".repeat(4096);
+        assert!(tx.queue_desktop(&data, &wake).unwrap());
+        rx.send_raw(b"input".to_vec()).await.unwrap();
+        assert_eq!(&tx.next().await.unwrap().unwrap()[..], b"input");
+        assert!(tx.desktop_pending());
+        assert_eq!(
+            tx.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(!tx.primary_connected());
+        assert!(tx.send_raw(b"next".to_vec()).await.is_err());
+        assert!(!tx.attach_backup(Port::pair().0));
+    }
+
+    #[tokio::test]
+    async fn blocked_primary_cannot_resume_partial_record_after_timeout() {
+        let (a, _b) = tokio::io::duplex(64);
+        let mut tx = super::super::FramedStream::from(a, "127.0.0.1:0".parse().unwrap());
+        tx.set_key(sodiumoxide::crypto::secretbox::gen_key());
+        tx.set_send_timeout(35);
+        assert!(tx.send_raw(vec![7; 4096]).await.is_err());
+        assert!(!tx.primary_connected());
+        assert!(tx.send_raw(vec![1]).await.is_err());
+        assert!(tx.next().await.unwrap().is_err());
     }
 
     async fn tcp_pair() -> (super::super::FramedStream, super::super::FramedStream) {
